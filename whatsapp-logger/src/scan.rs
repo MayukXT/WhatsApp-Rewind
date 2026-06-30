@@ -147,13 +147,10 @@ impl ScanEngine {
         )
         .map_err(|e| anyhow::anyhow!("send error: {}", e))?;
 
-        // 2. Read local WA-JS content
-        let wa_js_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("wppconnect-wa.js");
-
-        let wa_js_content = std::fs::read_to_string(&wa_js_path)
-            .context(format!("failed to read WA-JS bundle from {:?}", wa_js_path))?;
+        // 2. Load the embedded WA-JS bundle. Baked into the binary at compile
+        // time (like listener.js below) so the logger is fully self-contained:
+        // it needs no source tree at runtime and survives being moved/renamed.
+        let wa_js_content = include_str!("wppconnect-wa.js");
 
         // 3. Register WA-JS on new documents
         tracing::info!("Registering WA-JS on new document evaluations...");
@@ -368,6 +365,109 @@ impl ScanEngine {
                     "params": {
                         "expression": js_expr
                     }
+                })
+                .to_string();
+
+                let _ = tx.send(evaluate_payload);
+            }
+            "get_overview" => {
+                let request_id = payload
+                    .get("requestId")
+                    .and_then(|r| r.as_str())
+                    .context("missing requestId")?
+                    .to_string();
+
+                let store = store.lock().unwrap();
+                let overview = store.get_overview(50)?;
+
+                let overview_json = serde_json::to_string(&overview)?;
+                let js_expr = format!(
+                    "if (window.whatsappLoggerBindingCallbacks && window.whatsappLoggerBindingCallbacks.has('{}')) {{ \
+                        const cb = window.whatsappLoggerBindingCallbacks.get('{}'); \
+                        window.whatsappLoggerBindingCallbacks.delete('{}'); \
+                        cb.resolve({}); \
+                    }}",
+                    request_id, request_id, request_id, overview_json
+                );
+
+                let eval_id = 10000 + (chrono::Utc::now().timestamp_millis() % 50000) as u64;
+                let evaluate_payload = json!({
+                    "id": eval_id,
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": js_expr
+                    }
+                })
+                .to_string();
+
+                let _ = tx.send(evaluate_payload);
+            }
+            "export_history" => {
+                let request_id = payload
+                    .get("requestId")
+                    .and_then(|r| r.as_str())
+                    .context("missing requestId")?
+                    .to_string();
+
+                let messages = {
+                    let store = store.lock().unwrap();
+                    store.export_all()?
+                };
+                let export = json!({
+                    "app": "WhatsApp Rewind",
+                    "format": "rewind-history-v1",
+                    "exported_at": chrono::Utc::now().to_rfc3339(),
+                    "count": messages.len(),
+                    "messages": messages,
+                });
+                let export_json = serde_json::to_string(&export)?;
+                let js_expr = format!(
+                    "if (window.whatsappLoggerBindingCallbacks && window.whatsappLoggerBindingCallbacks.has('{}')) {{ \
+                        const cb = window.whatsappLoggerBindingCallbacks.get('{}'); \
+                        window.whatsappLoggerBindingCallbacks.delete('{}'); \
+                        cb.resolve({}); \
+                    }}",
+                    request_id, request_id, request_id, export_json
+                );
+
+                let eval_id = 10000 + (chrono::Utc::now().timestamp_millis() % 50000) as u64;
+                let evaluate_payload = json!({
+                    "id": eval_id,
+                    "method": "Runtime.evaluate",
+                    "params": { "expression": js_expr }
+                })
+                .to_string();
+
+                let _ = tx.send(evaluate_payload);
+            }
+            "clear_all" => {
+                let request_id = payload
+                    .get("requestId")
+                    .and_then(|r| r.as_str())
+                    .context("missing requestId")?
+                    .to_string();
+
+                let removed = {
+                    let store = store.lock().unwrap();
+                    store.clear_all()?
+                };
+                tracing::info!(removed, "local vault cleared from settings panel");
+
+                let result_json = json!({ "ok": true, "removed": removed }).to_string();
+                let js_expr = format!(
+                    "if (window.whatsappLoggerBindingCallbacks && window.whatsappLoggerBindingCallbacks.has('{}')) {{ \
+                        const cb = window.whatsappLoggerBindingCallbacks.get('{}'); \
+                        window.whatsappLoggerBindingCallbacks.delete('{}'); \
+                        cb.resolve({}); \
+                    }}",
+                    request_id, request_id, request_id, result_json
+                );
+
+                let eval_id = 10000 + (chrono::Utc::now().timestamp_millis() % 50000) as u64;
+                let evaluate_payload = json!({
+                    "id": eval_id,
+                    "method": "Runtime.evaluate",
+                    "params": { "expression": js_expr }
                 })
                 .to_string();
 

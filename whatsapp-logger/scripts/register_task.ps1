@@ -1,131 +1,135 @@
+#requires -Version 5.1
+<#
+    WhatsApp Rewind - autostart setup (run once, interactively).
+
+    Goal: the logger runs SILENTLY in the background and attaches to WhatsApp
+    whenever it opens - at sign-in OR when the user launches WhatsApp manually.
+
+    How it stays windowless:
+      * The release binary is built with windows_subsystem = "windows", so it has
+        NO console. We launch that EXE DIRECTLY (never via powershell.exe), so no
+        terminal window is ever shown.
+
+    How WhatsApp exposes its CDP port for any launch:
+      * We write WhatsApp-scoped WebView2 "AdditionalBrowserArguments" into the
+        per-user policy registry (read live every time WhatsApp's WebView2 starts,
+        regardless of who launches it). A global user env var is kept only as a
+        fallback so a fresh install keeps working before the next sign-in.
+
+    The logger is a persistent, single-instance background process, so it does
+    NOT launch or restart WhatsApp - it simply waits and attaches.
+#>
 param(
-    [string]$LoggerPath,
-    [string]$LauncherPath
+    [string]$LoggerPath
 )
 
+$ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 
-# 1. Resolve executable path if not specified
-if (-not $LoggerPath) {
-    $LoggerPath = Resolve-Path "$ScriptDir\..\target\release\whatsapp-rewind.exe" -ErrorAction SilentlyContinue
-    if (-not $LoggerPath) {
-        $LoggerPath = Resolve-Path "$ScriptDir\..\target\debug\whatsapp-rewind.exe" -ErrorAction SilentlyContinue
+$WhatsAppAumid  = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
+$WebView2Key    = "HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+$LegacyLoaderKey= "HKCU:\Software\Policies\Microsoft\EmbeddedBrowserWebView\LoaderOverride"
+$DebugArgs      = "--remote-debugging-port=0 --remote-allow-origins=*"
+$EnvVarName     = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+$TaskName       = "WhatsAppRewind"
+
+# ---------------------------------------------------------------------------
+# 1. Resolve the GUI (windowless) release binary.
+# ---------------------------------------------------------------------------
+function Resolve-LoggerPath {
+    param([string]$PathFromArgs)
+
+    if ($PathFromArgs) { return (Resolve-Path $PathFromArgs).Path }
+
+    $release = Resolve-Path "$ScriptDir\..\target\release\whatsapp-rewind.exe" -ErrorAction SilentlyContinue
+    if ($release) { return $release.Path }
+
+    Write-Warning "Release binary not found. Build it first for a windowless run:"
+    Write-Warning "    cargo build --release"
+    $debug = Resolve-Path "$ScriptDir\..\target\debug\whatsapp-rewind.exe" -ErrorAction SilentlyContinue
+    if ($debug) {
+        Write-Warning "Falling back to the DEBUG binary - it WILL show a console window."
+        return $debug.Path
     }
-    if (-not $LoggerPath) {
-        $LoggerPath = Resolve-Path "$ScriptDir\..\target\release\whatsapp-logger.exe" -ErrorAction SilentlyContinue
-    }
-    if (-not $LoggerPath) {
-        $LoggerPath = Resolve-Path "$ScriptDir\..\target\debug\whatsapp-logger.exe" -ErrorAction SilentlyContinue
-    }
+    throw "Could not find whatsapp-rewind.exe. Build it first: cargo build --release"
 }
 
-if (-not $LoggerPath) {
-    Write-Error "Could not find whatsapp-rewind.exe in target/release or target/debug. Please build the project first or provide a -LoggerPath."
-    exit 1
-}
-
-$LoggerPath = (Resolve-Path $LoggerPath).Path
-if (-not $LauncherPath) {
-    $LauncherPath = Join-Path $ScriptDir "start-whatsapp-rewind.ps1"
-}
-$LauncherPath = (Resolve-Path $LauncherPath).Path
-Write-Host "Registering WhatsApp Rewind launcher at: $LauncherPath"
-Write-Host "Logger executable: $LoggerPath"
-
-function Install-StartupShortcut {
-    param(
-        [Parameter(Mandatory=$true)][string]$TargetPath,
-        [Parameter(Mandatory=$true)][string]$LoggerPath
-    )
-
-    $StartupDir = [Environment]::GetFolderPath("Startup")
-    if (-not $StartupDir) {
-        throw "Could not resolve the current user's Startup folder."
-    }
-
-    $ShortcutPath = Join-Path $StartupDir "WhatsApp Rewind.lnk"
-    $Shell = New-Object -ComObject WScript.Shell
-    $Shortcut = $Shell.CreateShortcut($ShortcutPath)
-    $Shortcut.TargetPath = "powershell.exe"
-    $Shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$TargetPath`" -LoggerPath `"$LoggerPath`""
-    $Shortcut.WorkingDirectory = Split-Path -Parent $TargetPath
-    $Shortcut.WindowStyle = 7
-    $Shortcut.Description = "Starts WhatsApp Rewind before WhatsApp Desktop"
-    $Shortcut.Save()
-    Write-Host "Installed per-user Startup shortcut: $ShortcutPath"
-}
-
-# 2. Ensure environment variable is configured for remote debugging in WebView2
-$EnvVarName = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
-$CurrentVal = [Environment]::GetEnvironmentVariable($EnvVarName, "User")
-$WebView2PolicyPath = "HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
-$LegacyLoaderOverrideBasePath = "HKCU:\Software\Policies\Microsoft\EmbeddedBrowserWebView\LoaderOverride"
-$WebView2DebugArgs = "--remote-debugging-port=0 --remote-allow-origins=*"
-$WhatsAppHostExe = "WhatsApp.Root.exe"
-$WhatsAppAumid = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"
-$MigratedWhatsAppArgs = ""
-
-if ($CurrentVal) {
-    Write-Host "Removing global $EnvVarName so WebView2 can use app-specific registry overrides..."
-    $CleanedVal = ($CurrentVal `
-        -replace "(^|\s)--remote-debugging-port(=|\s+)\S+", "" `
-        -replace "(^|\s)--remote-allow-origins(=|\s+)\S+", "" `
-        -replace "\s{2,}", " ").Trim()
-
-    [Environment]::SetEnvironmentVariable($EnvVarName, $null, "User")
-    Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
-
-    if ($CleanedVal) {
-        $MigratedWhatsAppArgs = $CleanedVal
-        Write-Warning "Will migrate remaining global WebView2 flags to the WhatsApp-only policy if registry access is available: $CleanedVal"
-    } else {
-        Write-Host "Removed $EnvVarName."
-    }
-} else {
-    Write-Host "No global WebView2 remote debugging environment variable is configured."
-}
-
-$WebView2Args = "$MigratedWhatsAppArgs $WebView2DebugArgs".Trim()
-Write-Host "Configuring WhatsApp-only WebView2 debugging policy..."
-
-try {
-    New-Item -Path $WebView2PolicyPath -Force -ErrorAction Stop | Out-Null
-    New-ItemProperty -Path $WebView2PolicyPath -Name $WhatsAppHostExe -Value $WebView2Args -PropertyType String -Force -ErrorAction Stop | Out-Null
-    New-ItemProperty -Path $WebView2PolicyPath -Name $WhatsAppAumid -Value $WebView2Args -PropertyType String -Force -ErrorAction Stop | Out-Null
-
-    foreach ($AppId in @($WhatsAppAumid, $WhatsAppHostExe)) {
-        $OverridePath = Join-Path $LegacyLoaderOverrideBasePath $AppId
-        if (Test-Path $OverridePath) {
-            Remove-ItemProperty -Path $OverridePath -Name "additionalBrowserArguments" -ErrorAction SilentlyContinue
+# ---------------------------------------------------------------------------
+# 2. WebView2 debugging: WhatsApp-scoped policy registry (+ env fallback).
+# ---------------------------------------------------------------------------
+function Enable-WhatsAppWebView2Debugging {
+    $registryOk = $false
+    try {
+        New-Item -Path $WebView2Key -Force -ErrorAction Stop | Out-Null
+        # Cover every name WhatsApp's WebView2 host may match. Extra names are
+        # harmless - WebView2 only honors the one matching the real host exe.
+        foreach ($name in @("WhatsApp.exe", "WhatsApp.Root.exe", $WhatsAppAumid)) {
+            New-ItemProperty -Path $WebView2Key -Name $name -Value $DebugArgs -PropertyType String -Force -ErrorAction Stop | Out-Null
         }
+        # Drop any stale legacy loader override that could fight the policy.
+        foreach ($appId in @($WhatsAppAumid, "WhatsApp.Root.exe")) {
+            $p = Join-Path $LegacyLoaderKey $appId
+            if (Test-Path $p) { Remove-ItemProperty -Path $p -Name "additionalBrowserArguments" -ErrorAction SilentlyContinue }
+        }
+        $registryOk = $true
+        Write-Host "[ok] WhatsApp-scoped WebView2 debugging configured (policy registry)."
+    } catch {
+        Write-Warning "Could not write the WebView2 policy registry key: $_"
     }
 
-    Write-Host "WebView2 arguments configured for WhatsApp only: $WebView2Args"
-} catch {
-    Write-Warning "Could not write the WebView2 policy registry key: $_"
-    Write-Warning "Falling back to a global dynamic WebView2 debug port. This is less scoped, but avoids fixed-port collisions."
-    [Environment]::SetEnvironmentVariable($EnvVarName, $WebView2DebugArgs, "User")
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $WebView2DebugArgs
-    Write-Host "Set $EnvVarName=$WebView2DebugArgs"
+    # Keep / set a user-scoped global fallback. With port=0 (dynamic) there is no
+    # fixed-port collision; scan.rs reads WhatsApp's own DevToolsActivePort file.
+    $current = [Environment]::GetEnvironmentVariable($EnvVarName, "User")
+    if (-not $registryOk -or -not $current) {
+        [Environment]::SetEnvironmentVariable($EnvVarName, $DebugArgs, "User")
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $DebugArgs
+        Write-Host "[ok] Global WebView2 debug fallback set ($EnvVarName)."
+    } else {
+        Write-Host "[ok] Existing global WebView2 debug fallback kept."
+    }
 }
 
-Write-Host "WhatsApp Rewind launcher will start the logger first, then start WhatsApp Desktop."
+# ---------------------------------------------------------------------------
+# 3. Per-user Startup shortcut -> launch the EXE DIRECTLY (no PowerShell window).
+# ---------------------------------------------------------------------------
+function Install-StartupShortcut {
+    param([Parameter(Mandatory)][string]$ExePath)
 
-# 3. Create the XML task definition
-$XmlTemplate = @"
+    $startupDir = [Environment]::GetFolderPath("Startup")
+    if (-not $startupDir) { throw "Could not resolve the current user's Startup folder." }
+
+    $shortcutPath = Join-Path $startupDir "WhatsApp Rewind.lnk"
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($shortcutPath)
+    $sc.TargetPath       = $ExePath
+    $sc.Arguments        = "--log-level info"
+    $sc.WorkingDirectory = Split-Path -Parent $ExePath
+    $sc.WindowStyle      = 1   # irrelevant: GUI-subsystem exe shows no window
+    $sc.Description      = "WhatsApp Rewind - runs hidden in the background"
+    $sc.Save()
+    Write-Host "[ok] Startup shortcut installed (launches the exe directly): $shortcutPath"
+}
+
+# ---------------------------------------------------------------------------
+# 4. Scheduled task: action runs the EXE directly; logon + WhatsApp-launch triggers.
+# ---------------------------------------------------------------------------
+function Register-RewindTask {
+    param([Parameter(Mandatory)][string]$ExePath)
+
+    $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Starts WhatsApp Rewind before WhatsApp Desktop</Description>
+    <Description>Runs WhatsApp Rewind silently in the background and attaches to WhatsApp.</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-      <Delay>PT10S</Delay>
+      <Delay>PT5S</Delay>
     </LogonTrigger>
     <EventTrigger>
       <Enabled>true</Enabled>
-      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-TWinUI/Operational"&gt;&lt;Select Path="Microsoft-Windows-TWinUI/Operational"&gt;*[System[(EventID=1621)]] and *[EventData[Data[@Name='ApplicationId']='5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-TWinUI/Operational"&gt;&lt;Select Path="Microsoft-Windows-TWinUI/Operational"&gt;*[System[(EventID=1621)]] and *[EventData[Data[@Name='ApplicationId']='$WhatsAppAumid']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
   </Triggers>
   <Principals>
@@ -139,10 +143,10 @@ $XmlTemplate = @"
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
+    <StartWhenAvailable>true</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
-      <StopOnIdleEnd>true</StopOnIdleEnd>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
       <RestartOnIdle>false</RestartOnIdle>
     </IdleSettings>
     <AllowStartOnDemand>true</AllowStartOnDemand>
@@ -159,31 +163,63 @@ $XmlTemplate = @"
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -ExecutionPolicy Bypass -File "$LauncherPath" -LoggerPath "$LoggerPath"</Arguments>
+      <Command>"$ExePath"</Command>
+      <Arguments>--log-level info</Arguments>
+      <WorkingDirectory>$(Split-Path -Parent $ExePath)</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
 "@
 
-# 4. Register the task using Register-ScheduledTask
-Write-Host "Registering task 'WhatsAppRewind' in Task Scheduler..."
-try {
-    Register-ScheduledTask -TaskName "WhatsAppRewind" -Xml $XmlTemplate -Force -ErrorAction Stop | Out-Null
-    Write-Host "Task successfully registered!"
-    Write-Host "Use the WhatsApp Rewind shortcut/task to launch WhatsApp with the logger already running."
-} catch {
-    Write-Warning "Failed to register or update the scheduled task: $_"
-    $ExistingTask = Get-ScheduledTask -TaskName "WhatsAppRewind" -ErrorAction SilentlyContinue
-    if ($ExistingTask) {
-        Write-Warning "An existing WhatsAppRewind task is present, but it may not include the newest launcher action."
-    }
-
-    try {
-        Install-StartupShortcut -TargetPath $LauncherPath -LoggerPath $LoggerPath
-        Write-Host "Startup fallback installed. WhatsApp Rewind will start before WhatsApp on sign-in."
-    } catch {
-        Write-Error "Failed to install Startup shortcut fallback: $_"
-        exit 1
-    }
+    Register-ScheduledTask -TaskName $TaskName -Xml $xml -Force -ErrorAction Stop | Out-Null
+    Write-Host "[ok] Scheduled task '$TaskName' registered (logon + WhatsApp-launch triggers)."
 }
+
+# ---------------------------------------------------------------------------
+# 5. Start the logger now (hidden) and clear any stray console build.
+# ---------------------------------------------------------------------------
+function Start-LoggerNow {
+    param([Parameter(Mandatory)][string]$ExePath)
+
+    # Kill the old console-subsystem build if it's lingering (this is the
+    # "terminal" the user used to see).
+    Get-Process -Name "whatsapp-logger" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+    if (Get-Process -Name "whatsapp-rewind" -ErrorAction SilentlyContinue) {
+        Write-Host "[ok] WhatsApp Rewind is already running."
+        return
+    }
+    Start-Process -FilePath $ExePath -ArgumentList "--log-level info" `
+        -WorkingDirectory (Split-Path -Parent $ExePath) -WindowStyle Hidden | Out-Null
+    Write-Host "[ok] WhatsApp Rewind started (hidden, no window)."
+}
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+$exe = Resolve-LoggerPath -PathFromArgs $LoggerPath
+Write-Host "Logger executable: $exe"
+
+Enable-WhatsAppWebView2Debugging
+
+try {
+    Register-RewindTask -ExePath $exe
+    # The task supersedes the Startup shortcut. Remove any stale shortcut (e.g. an
+    # older one that launched powershell.exe) so nothing flashes a window at logon.
+    $staleShortcut = Join-Path ([Environment]::GetFolderPath("Startup")) "WhatsApp Rewind.lnk"
+    if (Test-Path $staleShortcut) {
+        Remove-Item $staleShortcut -Force -ErrorAction SilentlyContinue
+        Write-Host "[ok] Removed stale Startup shortcut (the scheduled task is used instead)."
+    }
+} catch {
+    Write-Warning "Scheduled-task registration failed ($_). Using the Startup-shortcut fallback."
+    Install-StartupShortcut -ExePath $exe
+}
+
+Start-LoggerNow -ExePath $exe
+
+Write-Host ""
+Write-Host "Done. WhatsApp Rewind will start hidden at sign-in and attach to WhatsApp."
+Write-Host "IMPORTANT: restart WhatsApp once now so its WebView2 picks up the debug port:"
+Write-Host "    - Quit WhatsApp from the tray, then reopen it normally."
+Write-Host "Logs: %LOCALAPPDATA%\WhatsAppRewind\whatsapp-rewind.log"

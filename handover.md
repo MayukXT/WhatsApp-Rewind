@@ -92,6 +92,36 @@ Fix: remove the global fixed-port debugging env var, prefer WhatsApp-only `Addit
 
 Observed machine constraint: this profile currently denies writes to the WebView2 policy registry key and denies updating the Task Scheduler task. The script therefore falls back to global dynamic `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=0 --remote-allow-origins=*` plus the per-user Startup shortcut. This is less scoped but avoids the broken fixed `9222` collision.
 
+## 2026-07-01 Windowless Autostart + Self-Contained Binary
+
+Superseded the launcher approach. The previous design started the logger via a
+Startup shortcut that ran `powershell.exe -File start-whatsapp-rewind.ps1`, which
+(a) flashed a PowerShell console window and (b) force-launched/restarted WhatsApp,
+coupling logger startup to opening WhatsApp. It also pointed at a non-existent
+`target\debug\whatsapp-rewind.exe`, and a stray console-subsystem `whatsapp-logger.exe`
+was the actual "terminal" the user saw.
+
+New model:
+- The logger runs **silently in the background** from sign-in and attaches to
+  WhatsApp whenever it opens — at logon **or** on manual WhatsApp launch. It never
+  launches/restarts WhatsApp.
+- Autostart launches the **release exe directly** (it is `windows_subsystem = "windows"`,
+  so zero console). `register_task.ps1` prefers a hidden Scheduled Task (LogonTrigger +
+  WhatsApp-launch EventTrigger + RestartOnFailure), falling back to a per-user Startup
+  shortcut that also points straight at the exe. No `powershell.exe` in the autostart path.
+- WhatsApp's CDP port is exposed via the **WhatsApp-scoped WebView2 policy registry**
+  (`HKCU\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments`, which
+  is writable on this profile), with the global `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+  env var kept only as a fallback. `--remote-debugging-port=0` (dynamic) avoids fixed-port
+  collisions; `scan.rs` discovers WhatsApp's own `DevToolsActivePort`.
+- `scan.rs` now embeds `wppconnect-wa.js` via `include_str!` (like `listener.js`), so the
+  binary is fully self-contained — no source tree needed at runtime. NOTE: the autostart
+  task/shortcut store an **absolute exe path**, so re-run `register_task.ps1` after any
+  folder move/rename. Editing `listener.js`/`wppconnect-wa.js` requires `cargo build --release`.
+
+One-time user step after install: quit WhatsApp from the tray and reopen it so its
+WebView2 picks up the scoped registry args.
+
 ## User Safety Rules
 
 - Never modify WhatsApp files or WhatsApp databases.

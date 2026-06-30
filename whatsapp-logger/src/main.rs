@@ -1,3 +1,8 @@
+// Release builds run as a Windows GUI-subsystem binary so no console window
+// is ever spawned when WhatsApp launches the logger. Logs still go to the
+// `whatsapp-rewind.log` file in the data dir. Debug builds keep the console.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod models;
 mod scan;

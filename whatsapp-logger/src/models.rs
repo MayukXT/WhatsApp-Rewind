@@ -61,3 +61,22 @@ pub struct EditHistoryItem {
     pub text: String,
     pub edited_at: String,
 }
+
+/// Aggregate view used by the injected settings panel (Surface 2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Overview {
+    pub captured: i64,
+    pub edited: i64,
+    pub deleted: i64,
+    pub recent: Vec<RecentMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentMessage {
+    pub id: String,
+    pub chat_id: String,
+    pub status: String,
+    pub current_text: String,
+    pub updated_at: String,
+    pub edits: Vec<EditHistoryItem>,
+}

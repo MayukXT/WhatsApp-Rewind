@@ -26,6 +26,13 @@ output-dump/
 backups/
 tmp/
 temp/
+.tmp-figma/
+
+# Design mockups & screenshots kept at repo root — local only.
+# Screenshots can contain real chat content (IDs, message text); never commit them.
+/*.png
+/*.jpg
+/*.jpeg
 
 # OS/editor noise
 .DS_Store

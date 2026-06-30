@@ -1,7 +1,7 @@
 use crate::models::{BubbleSnapshot, MessageStatus};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 pub struct Store {
@@ -78,22 +78,46 @@ impl Store {
 
     pub fn mark_edited(&self, b: &BubbleSnapshot, old_text: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let prev_status: String = self.conn.query_row(
-            "SELECT status FROM messages WHERE id=?1",
-            params![b.id],
-            |r| r.get(0),
-        )?;
+        // Missing row is NOT an error: we may have missed the original `new`
+        // event (message sent before the logger attached, or an event WA-JS did
+        // not emit — e.g. some "Message yourself" cases). Record it anyway so an
+        // edit is never silently dropped.
+        let prev_status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM messages WHERE id=?1",
+                params![b.id],
+                |r| r.get(0),
+            )
+            .optional()?;
 
-        let new_status = if prev_status == "deleted" {
-            MessageStatus::EditedThenDeleted
-        } else {
-            MessageStatus::Edited
-        };
-
-        self.conn.execute(
-            "UPDATE messages SET text=?1, status=?2, updated_at=?3 WHERE id=?4",
-            params![b.text, new_status.as_str(), now, b.id],
-        )?;
+        match prev_status {
+            Some(status) => {
+                let new_status = if status == "deleted" {
+                    MessageStatus::EditedThenDeleted
+                } else {
+                    MessageStatus::Edited
+                };
+                self.conn.execute(
+                    "UPDATE messages SET text=?1, status=?2, updated_at=?3 WHERE id=?4",
+                    params![b.text, new_status.as_str(), now, b.id],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO messages (id, chat_id, sender, text, status, captured_at, updated_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,?6)",
+                    params![
+                        b.id,
+                        b.chat_id,
+                        b.sender,
+                        b.text,
+                        MessageStatus::Edited.as_str(),
+                        now
+                    ],
+                )?;
+            }
+        }
 
         let version: i64 = self
             .conn
@@ -114,22 +138,38 @@ impl Store {
 
     pub fn mark_deleted(&self, id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let prev_status: String = self.conn.query_row(
-            "SELECT status FROM messages WHERE id=?1",
-            params![id],
-            |r| r.get(0),
-        )?;
+        // Same resilience as mark_edited: a delete for a message we never
+        // captured still gets recorded (with an empty body) so the "deleted"
+        // badge can surface, rather than erroring the whole event out.
+        let prev_status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM messages WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
 
-        let new_status = if prev_status == "edited" {
-            MessageStatus::EditedThenDeleted
-        } else {
-            MessageStatus::Deleted
-        };
-
-        self.conn.execute(
-            "UPDATE messages SET status=?1, updated_at=?2 WHERE id=?3",
-            params![new_status.as_str(), now, id],
-        )?;
+        match prev_status {
+            Some(status) => {
+                let new_status = if status == "edited" {
+                    MessageStatus::EditedThenDeleted
+                } else {
+                    MessageStatus::Deleted
+                };
+                self.conn.execute(
+                    "UPDATE messages SET status=?1, updated_at=?2 WHERE id=?3",
+                    params![new_status.as_str(), now, id],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO messages (id, chat_id, sender, text, status, captured_at, updated_at)
+                     VALUES (?1,'','','',?2,?3,?3)",
+                    params![id, MessageStatus::Deleted.as_str(), now],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -223,6 +263,124 @@ impl Store {
             current_text,
             edits,
         }))
+    }
+
+    /// Aggregate snapshot for the injected settings panel (Surface 2): total
+    /// captured rows, edited/deleted counts, and the most recently changed
+    /// messages (anything not still `live`) with their edit ledgers attached.
+    pub fn get_overview(&self, limit: usize) -> Result<crate::models::Overview> {
+        let captured: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let edited: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE status IN ('edited','edited_then_deleted')",
+            [],
+            |r| r.get(0),
+        )?;
+        let deleted: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE status IN ('deleted','edited_then_deleted')",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, chat_id, status, text, updated_at FROM messages \
+             WHERE status != 'live' ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut recent = Vec::with_capacity(rows.len());
+        for (id, chat_id, status, current_text, updated_at) in rows {
+            let mut hstmt = self.conn.prepare(
+                "SELECT version, text, edited_at FROM edit_history WHERE message_id=?1 ORDER BY version ASC",
+            )?;
+            let edits = hstmt
+                .query_map(params![id], |row| {
+                    Ok(crate::models::EditHistoryItem {
+                        version: row.get(0)?,
+                        text: row.get(1)?,
+                        edited_at: row.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            recent.push(crate::models::RecentMessage {
+                id,
+                chat_id,
+                status,
+                current_text,
+                updated_at,
+                edits,
+            });
+        }
+
+        Ok(crate::models::Overview {
+            captured,
+            edited,
+            deleted,
+            recent,
+        })
+    }
+
+    /// Export the whole vault (every captured message + its edit ledger),
+    /// newest first. Backs the settings panel's Export action.
+    pub fn export_all(&self) -> Result<Vec<crate::models::RecentMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, chat_id, status, text, updated_at FROM messages ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, chat_id, status, current_text, updated_at) in rows {
+            let mut hstmt = self.conn.prepare(
+                "SELECT version, text, edited_at FROM edit_history WHERE message_id=?1 ORDER BY version ASC",
+            )?;
+            let edits = hstmt
+                .query_map(params![id], |row| {
+                    Ok(crate::models::EditHistoryItem {
+                        version: row.get(0)?,
+                        text: row.get(1)?,
+                        edited_at: row.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out.push(crate::models::RecentMessage {
+                id,
+                chat_id,
+                status,
+                current_text,
+                updated_at,
+                edits,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Permanently clear every captured message and edit from the local vault.
+    /// Returns the number of message rows removed. WhatsApp is untouched.
+    pub fn clear_all(&self) -> Result<usize> {
+        self.conn.execute("DELETE FROM edit_history", [])?;
+        let removed = self.conn.execute("DELETE FROM messages", [])?;
+        Ok(removed)
     }
 }
 

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WhatsApp Rewind — Settings</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app" id="app">
+
+    <!-- ---------------- Title bar ---------------- -->
+    <header class="titlebar">
+      <div class="titlebar__brand">
+        <span class="titlebar__logo" data-icon="walogo"></span>
+        <span class="titlebar__name">WhatsApp</span>
+        <span class="titlebar__sep"></span>
+        <span class="titlebar__ext">Rewind</span>
+      </div>
+      <div class="titlebar__controls">
+        <button class="winbtn" title="Minimize" data-icon="win-min"></button>
+        <button class="winbtn" title="Maximize" data-icon="win-max"></button>
+        <button class="winbtn winbtn--close" title="Close" data-icon="win-close"></button>
+      </div>
+    </header>
+
+    <!-- ---------------- Body ---------------- -->
+    <div class="body">
+
+      <!-- WhatsApp rail (context only). The Rewind extension icon lives near the
+           bottom, directly above the Settings gear — never a copy of WA's sidebar. -->
+      <nav class="rail" id="rail" aria-label="WhatsApp navigation"></nav>
+
+      <!-- Rewind sidebar panel -->
+      <aside class="sidebar" id="sidebar" aria-label="WhatsApp Rewind settings">
+        <div class="sidebar__header">
+          <div class="sidebar__titlewrap">
+            <span class="sidebar__mark" data-icon="rewind"></span>
+            <span class="sidebar__title">WhatsApp Rewind<small>Local message vault</small></span>
+          </div>
+          <button class="toggle is-on" id="extToggle" role="switch" aria-checked="true" aria-label="Extension enabled">
+            <span class="toggle__knob"></span>
+          </button>
+        </div>
+
+        <div class="sidebar__search">
+          <span class="sidebar__search-icon" data-icon="search"></span>
+          <input type="text" id="searchInput" placeholder="Search settings" autocomplete="off" aria-label="Search settings" />
+          <button class="sidebar__search-clear" id="searchClear" aria-label="Clear search" data-icon="win-close"></button>
+        </div>
+
+        <div class="sidebar__menu" id="menu" role="navigation"></div>
+
+        <div class="sidebar__footer">
+          <span class="privacy__icon" data-icon="shield"></span>
+          <div class="privacy__text">
+            <div class="privacy__title">Private &amp; secure</div>
+            <div class="privacy__sub">Everything is stored locally, encrypted.</div>
+          </div>
+          <span class="privacy__lock" data-icon="lock"></span>
+        </div>
+      </aside>
+
+      <!-- Content area (rendered by the router) -->
+      <main class="content" id="content"></main>
+
+    </div>
+
+    <!-- modal + toast layers -->
+    <div class="scrim" id="scrim" role="dialog" aria-modal="true" aria-hidden="true"></div>
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
